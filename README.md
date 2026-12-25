@@ -1,0 +1,69 @@
+# autoworx-buyer-worker
+
+Fills a shopping cart on a supplier's website for Otto, then stops. A person checks the cart and
+pays on the supplier's site.
+
+    Otto (autoworx-copilot) ── POST /carts ──▶ worker ──▶ one Chromium per cart ──▶ supplier site
+    Otto settings (autoworx-platform) ── PUT /logins ──▶ encrypted login file
+
+## What it can't do
+
+These are enforced in code, not only in the prompt, and tested against a real browser on a
+hostile fake shop (`test/shop.test.ts`).
+
+| Rule | Where |
+| --- | --- |
+| Click a button or link that checks out or pays | `guards.ts` `startsCheckout` |
+| Send a request that places an order, even from a harmless-looking button | `guards.ts` `placesOrder` |
+| Open a checkout page, or any page off the approved site | `shop.ts` |
+| Type into a card field | `shop.ts` |
+| Reach a payment company, the private network or this machine | `egress-proxy.ts` |
+| Show a password to the model, a log or an API caller | `shop.ts`, `vault.ts` |
+| Use a login on a site it wasn't saved for | `vault.ts` |
+| Report a price the cart page doesn't show | `agent.ts` `finish` |
+
+The rules match words and addresses, so an unusual shop could still name its order button something
+new. Use supplier accounts **without a saved card or pay-on-account ordering** where you can.
+
+## API
+
+| Call | Key | Does |
+| --- | --- | --- |
+| `POST /carts` | `BUYER_WORKER_KEY` | `{companyId, allowedDomain, task, loginName?, stopBefore: "payment"}` → the cart |
+| `PUT /logins` | `BUYER_VAULT_KEY` | `{companyId, loginName, domain, username, password}` |
+| `GET /logins?companyId=` | `BUYER_VAULT_KEY` | The sites with a saved login, never the login |
+| `DELETE /logins` | `BUYER_VAULT_KEY` | `{companyId, loginName, domain}` |
+| `GET /shots/:id.png` | none | A cart screenshot, for 24 hours, by an unguessable id |
+| `GET /health` | none | |
+
+`429` means busy or over the hourly limit; `502` means the site didn't work.
+
+## Run
+
+    npm ci
+    PLAYWRIGHT_BROWSERS_PATH=0 npx playwright install chromium --only-shell
+    npm test
+    cp .env.example .env   # fill it in
+    PLAYWRIGHT_BROWSERS_PATH=0 node --env-file=.env src/main.ts
+
+There is no build step: Node 22.18+ runs the TypeScript directly.
+
+## Deploy on Railway
+
+1. Create a **separate project** for it. Services in one Railway project share a private network, and
+   this one runs a browser on other people's websites. The proxy already blocks private addresses;
+   the separate project is the second lock.
+2. Deploy this repo (it has a Dockerfile) with 2 GB of memory, and add a volume at `/data`.
+3. Give it a public domain and set the variables in `.env.example`.
+4. Keep **one replica**: logins and limits live in that one instance.
+
+If the log says `chromium_sandbox_unavailable`, the host doesn't allow Chromium's own sandbox and the
+container is the only wall around the browser. That is common on shared hosts. Set
+`CHROMIUM_SANDBOX=on` to refuse to run that way.
+
+## Known limits
+
+- Captchas and one-time codes: the job stops and says so.
+- A cart filled without a login exists only in the worker's browser, so the shop gets the list and the
+  screenshot, not a cart they can open. The reply says `loggedIn: false`.
+- Suppliers may forbid automated use in their terms. Check before adding a site.

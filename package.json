@@ -1,0 +1,25 @@
+{
+  "name": "autoworx-buyer-worker",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "start": "node src/main.ts",
+    "test": "PLAYWRIGHT_BROWSERS_PATH=0 node --test 'test/*.test.ts'",
+    "typecheck": "tsc",
+    "format": "prettier --write src test"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "1.25.0",
+    "playwright": "1.66.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "prettier": "3.10.3",
+    "typescript": "7.1.2"
+  }
+}
