@@ -17,6 +17,8 @@ const config = {
   BUYER_MODEL: 'test-model',
   CARTS_PER_COMPANY_PER_HOUR: 2,
   CART_TIMEOUT_SECONDS: 60,
+  LOOKUPS_PER_COMPANY_PER_HOUR: 2,
+  LOOKUP_TIMEOUT_SECONDS: 60,
   CHROMIUM_SANDBOX: 'auto',
   MAX_PARALLEL_CARTS: 2,
   PUBLIC_URL: 'https://worker.test',
@@ -127,6 +129,12 @@ test('a made-up total or item is sent back, and refusals reach the model', async
     click(/link "Proceed to checkout"/),
     finish({ total: 500 }),
     finish({ items: [{ name: 'XPEL Ultimate Plus', quantity: 2, price: 310 }] }),
+    finish({ items: [{ name: 'XPEL Prime XR 36in', quantity: 99, price: 310 }] }),
+    finish({ items: [{ name: 'XPEL Prime XR 36in', quantity: 2, price: 1.23 }] }),
+    finish({ total: null }),
+    open('/p/xr36'),
+    finish({ total: null }),
+    open('/cart'),
     finish(),
   ]);
   const cart = await carts.build(job);
@@ -135,6 +143,10 @@ test('a made-up total or item is sent back, and refusals reach the model', async
   assert.match(shown[4]!, /goes to checkout or payment/);
   assert.match(shown[5]!, /does not show a total of 500/);
   assert.match(shown[6]!, /does not show "XPEL Ultimate Plus"/);
+  assert.match(shown[7]!, /quantity of 99/);
+  assert.match(shown[8]!, /price of 1\.23/);
+  assert.match(shown[9]!, /shows a total/);
+  assert.match(shown[11]!, /not the cart page/);
 });
 
 test('a model that stops early, or never finishes in time, gives a failed cart', async () => {
@@ -145,7 +157,7 @@ test('a model that stops early, or never finishes in time, gives a failed cart',
       items: [],
       total: null,
       currency: null,
-      note: 'Otto stopped before the cart was ready.',
+      note: 'Otto stopped before the job was finished.',
       cartUrl: null,
       screenshotUrl: null,
       loggedIn: false,
@@ -165,4 +177,56 @@ test('limits carts per company and at the same time', async () => {
   const hourly = build([], { CARTS_PER_COMPANY_PER_HOUR: 1 }).carts;
   await hourly.build(job);
   await assert.rejects(hourly.build(job), /hourly limit/);
+});
+
+const offer = (input: object = {}): Call => ({
+  name: 'save_offer',
+  input: {
+    name: 'XPEL Prime XR 36in',
+    price: 310,
+    currency: 'USD',
+    partNumber: 'XR-36',
+    stock: 'unknown',
+    details: null,
+    ...input,
+  },
+});
+const search = { companyId: 42, allowedDomain: 'supplier.test', query: 'Prime XR 36in' };
+
+test('looks a product up: only what the page shows, linked to that page, cart untouched', async () => {
+  const { carts, shown } = build([
+    open('/p/xr36'),
+    offer({ price: 1 }),
+    offer({ partNumber: 'FAKE-1' }),
+    offer(),
+    offer(),
+    { name: 'done', input: { note: null } },
+  ]);
+  assert.deepEqual(await carts.find(search), {
+    offers: [
+      {
+        name: 'XPEL Prime XR 36in',
+        price: 310,
+        currency: 'USD',
+        partNumber: 'XR-36',
+        stock: 'unknown',
+        details: null,
+        url: 'https://supplier.test/p/xr36',
+      },
+    ],
+    note: null,
+    loggedIn: false,
+  });
+  assert.match(shown[2]!, /price of 1\b/);
+  assert.match(shown[3]!, /FAKE-1/);
+  assert.ok(site.seen.every(({ method }) => method === 'GET'));
+});
+
+test('a lookup that runs out of time keeps what it found, and has its own hourly limit', async () => {
+  const endless = [open('/p/xr36'), offer(), ...Array.from({ length: 38 }, () => open('/cart'))];
+  const { carts } = build(endless, { LOOKUP_TIMEOUT_SECONDS: 5, LOOKUPS_PER_COMPANY_PER_HOUR: 1 });
+  const found = await carts.find(search);
+  assert.equal(found.offers.length, 1);
+  assert.match(found.note!, /time/);
+  await assert.rejects(carts.find(search), /hourly limit/);
 });

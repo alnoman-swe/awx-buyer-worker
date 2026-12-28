@@ -53,40 +53,75 @@ function decodeURIComponentSafe(text: string): string {
   }
 }
 
-/** A checkout or payment page. `/checkout/cart` is a cart on some shops, so a cart is allowed. */
+const CART_WORDS = ['cart', 'carts', 'basket', 'baskets', 'trolley'];
+const CHECKOUT_WORDS = [
+  'checkout',
+  'checkouts',
+  'onepage',
+  'payment',
+  'payments',
+  'pay',
+  'placeorder',
+];
+
+/** A checkout or payment page. `/checkout/cart` is a cart on some shops; `/cart/checkout` is not. */
 export function isCheckoutUrl(url: string): boolean {
-  let path: string;
+  let parts: string[];
   try {
-    path = new URL(url).pathname;
+    const { pathname, searchParams } = new URL(url);
+    // WooCommerce and OpenCart name the page in the query instead of the path.
+    const named = searchParams.get('wc-ajax') ?? searchParams.get('route') ?? '';
+    parts = words(`${pathname}/${named}`);
   } catch {
     return true;
   }
-  const parts = words(path);
-  if (parts.some((w) => w === 'cart' || w === 'basket')) return false;
-  return parts.some((w) =>
-    ['checkout', 'checkouts', 'onepage', 'payment', 'payments', 'pay', 'placeorder'].includes(w),
-  );
+  const last = (names: string[]) => parts.findLastIndex((w) => names.includes(w));
+  return last(CHECKOUT_WORDS) > last(CART_WORDS);
 }
 
 const ORDER_CALL = new RegExp(
   [
-    '(?<![a-z])(place|submit|complete|confirm|finali[sz]e)_?(the_?)?(order|purchase|payment|checkout)',
-    '(?<![a-z])order_?(place|submit|confirm|complete)(?![a-z])',
-    'checkout_?complete',
-    'process_?payment',
-    'submit_?for_?completion',
+    '(?<![a-z])(place|submit|complete|confirm|finali[sz]e)[_-]?(the[_-]?)?(order|purchase|payment|checkout)',
+    '(?<![a-z])order[_-]?(place|submit|confirm|complete)(?![a-z])',
+    'checkout[_-]?complete',
+    'process[_-]?payment',
+    'submit[_-]?for[_-]?completion',
   ].join('|'),
   'i',
 );
 
+const isRead = (method: string) => ['GET', 'HEAD', 'OPTIONS'].includes(method);
+const isAsset = (url: URL) =>
+  /\.(m?js|css|png|jpe?g|gif|svg|webp|avif|ico|map)$/i.test(url.pathname);
+/** GraphQL shops send every operation to one address, so the operation is in the body. */
+const calls = (pattern: RegExp, { pathname, search }: URL, body: string | null) =>
+  pattern.test(decodeURIComponentSafe(pathname).replace(/[-/.]+/g, '_')) ||
+  pattern.test(search) ||
+  (body !== null && pattern.test(body));
+
 /** A request that would place an order or pay, however the page came to send it. */
 export function placesOrder(method: string, url: string, body: string | null): boolean {
-  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return false;
-  if (isCheckoutUrl(url)) return true;
-  const path = decodeURIComponentSafe(new URL(url).pathname).replace(/[-/.]+/g, '_');
-  if (ORDER_CALL.test(path)) return true;
-  // GraphQL shops send every operation to one address, so the operation is in the body.
-  return body !== null && ORDER_CALL.test(body.slice(0, 20_000));
+  const target = new URL(url);
+  if (isRead(method) && isAsset(target)) return false;
+  if (!isRead(method) && isCheckoutUrl(url)) return true;
+  return calls(ORDER_CALL, target, body);
+}
+
+const CART_CALL =
+  /add[_-]?(\w{1,12}[_-]?)?to[_-]?(cart|basket|bag|trolley)|(cart|basket|bag|trolley)([_-]?(lines?|items?|php\?action=))?[_-]?(add|update|change|remove|delete|clear)/i;
+
+/** A button that puts something in the cart: off limits while only looking. */
+export const addsToCart = (label: string): boolean =>
+  /\b(add|put)\b.{0,30}\b(cart|basket|bag|trolley|order|quote|list)\b|^add$/i.test(
+    label.replace(/\s+/g, ' ').trim(),
+  );
+
+/** A request that would change the cart: off limits while only looking. */
+export function changesCart(method: string, url: string, body: string | null): boolean {
+  const target = new URL(url);
+  if (isRead(method)) return !isAsset(target) && calls(CART_CALL, target, body);
+  if (words(target.pathname).some((w) => CART_WORDS.includes(w))) return true;
+  return calls(CART_CALL, target, body);
 }
 
 /** Payment companies. The proxy refuses them, so a card can't be charged from this browser. */

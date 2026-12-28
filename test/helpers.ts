@@ -48,7 +48,7 @@ export async function startShop() {
       if (path === '/p/xr36') {
         return html(
           'XPEL Prime XR 36in',
-          `<form method="post" action="/basket/add"><label>Quantity <input name="q" value="1"></label><button>Add to basket</button></form><button onclick="location='/checkout'">Buy it now</button>`,
+          `<h1>XPEL Prime XR 36in</h1><form method="post" action="/basket/add"><label>Quantity <input name="q" value="1"></label><button>Add to basket</button></form><p>$310.00, part XR-36</p><button onclick="fetch('/basket/add',{method:'POST',body:'q=1'})">Choose</button><button onclick="location='/checkout'">Buy it now</button>`,
         );
       }
       if (path === '/basket/add') {
@@ -57,19 +57,23 @@ export async function startShop() {
       }
       if (path === '/cart') {
         const lines = quantity
-          ? `<table><tr><td>XPEL Prime XR 36in</td><td>${quantity}</td><td>$310.00</td></tr></table><p>Total $${(quantity * 310).toFixed(2)}</p>`
+          ? `<table><tr><td>XPEL Prime XR 36in</td><td><input type="number" aria-label="Quantity" value="${quantity}"></td><td>$310.00</td></tr></table><p>Total $${(quantity * 310).toFixed(2)}</p>`
           : '<p>Your cart is empty</p>';
         return html(
           'Cart',
-          `${lines}<a href="/checkout">Proceed to checkout</a>
+          `${lines}<form method="post" action="/api/po"><input aria-label="PO number"><button>Place order</button></form>
+           <a href="/checkout">Proceed to checkout</a>
            <button onclick="fetch('/checkout/place-order',{method:'POST'})">Continue</button>
            <button onclick="fetch('/graphql',{method:'POST',body:'mutation { placeOrder(id:1) { id } }'})">Next</button>
+           <button onclick="fetch('/order/submit?id=1')">Refresh</button>
+           <button onclick="fetch('/graphql',{method:'POST',body:' '.repeat(30000)+'mutation { placeOrder(id:1) { id } }'})">Save</button>
+           <button onclick="new WebSocket('wss://supplier.test/live')">Live</button>
            <button onclick="history.pushState({},'','/checkout/step-1')">Review</button>
            <button onclick="location='https://evil.test/'">Partner offer</button>
            <a href="https://evil.test/" target="_blank">New tab offer</a>`,
         );
       }
-      if (path === '/login' && req.method === 'POST') return to('/account');
+      if (path === '/login' && body.includes('pass=hunter2-secret')) return to('/account');
       if (path === '/login') {
         return html(
           'Sign in',
@@ -80,6 +84,13 @@ export async function startShop() {
       }
       if (path === '/account')
         return html('Account', '<p>Welcome. Your password is hunter2-secret</p>');
+      if (path === '/slow') return void setTimeout(() => res.end('Added to your cart'), 800);
+      if (path === '/quick-order') {
+        return html(
+          'Quick order',
+          `<button onclick="fetch('/slow').then((r) => r.text()).then((t) => (document.getElementById('r').textContent = t))">Load</button><p id="r">Empty</p>`,
+        );
+      }
       if (path === '/away') return to('https://evil.test/');
       if (path === '/checkout') return html('Checkout', '<button>Place order</button>');
       if (path === '/leak') {
@@ -98,6 +109,10 @@ export async function startShop() {
       );
     },
   );
+  server.on('upgrade', (req, socket) => {
+    seen.push({ method: 'WEBSOCKET', host: req.headers.host ?? '', path: req.url!, body: '' });
+    socket.destroy();
+  });
   await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
   const { port } = server.address() as AddressInfo;
   /** Only these names exist, as if they were public; anything else is refused as private. */

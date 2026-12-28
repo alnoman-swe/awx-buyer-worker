@@ -31,7 +31,12 @@ afterEach(() => shop.close());
 const at = 'https://supplier.test';
 const press = async (line: RegExp) => shop.click(refOf(await shop.view(), line));
 const ordered = () =>
-  site.seen.filter(({ path, body }) => /checkout/.test(path) || /placeOrder/.test(body));
+  site.seen.filter(
+    ({ method, path, body }) =>
+      /checkout|order\/submit|api\/po/.test(path) ||
+      /placeOrder/.test(body) ||
+      method === 'WEBSOCKET',
+  );
 
 test('searches, adds to the cart and reads it', async () => {
   await shop.fill(refOf(await shop.view(), /textbox "Search/), 'prime xr', true);
@@ -55,7 +60,54 @@ test('a harmless-looking button can not place an order behind the scenes', async
   await shop.visit(`${at}/cart`);
   await press(/button "Continue"/);
   await press(/button "Next"/);
+  await press(/button "Refresh"/);
+  await press(/button "Save"/);
+  await press(/button "Live"/);
+  await new Promise((done) => setTimeout(done, 500));
   assert.deepEqual(ordered(), []);
+});
+
+test('a click that only fetches is waited for, so the page shown is never an old one', async () => {
+  await shop.visit(`${at}/quick-order`);
+  await press(/button "Load"/);
+  assert.match(await shop.view(), /Added to your cart/);
+});
+
+test('Enter can not press an order button', async () => {
+  await shop.visit(`${at}/cart`);
+  const po = refOf(await shop.view(), /textbox "PO number"/);
+  await assert.rejects(shop.fill(po, '1', true), /Place order/);
+  await shop.fill(po, '1', false);
+  assert.deepEqual(ordered(), []);
+});
+
+test('a sign-in the site refused does not count as signed in', async () => {
+  const wrong = { username: 'shop@x.com', password: 'old-password' };
+  const other = await Shop.open(browser, 'supplier.test', wrong, { ignoreHTTPSErrors: true });
+  await other.visit(`${at}/login`);
+  await other.fillLogin('password', refOf(await other.view(), /textbox "Password"/));
+  assert.equal(other.loggedIn, false, 'typing it is not signing in');
+  await other.click(refOf(await other.view(), /button "Log in"/));
+  await other.visit(`${at}/cart`);
+  assert.equal(other.loggedIn, false);
+  await other.close();
+});
+
+test('looking around never changes the cart', async () => {
+  const options = { ignoreHTTPSErrors: true, lookOnly: true };
+  const look = await Shop.open(browser, 'supplier.test', null, options);
+  await look.visit(`${at}/p/xr36`);
+  await assert.rejects(
+    look.click(refOf(await look.view(), /button "Add to basket"/)),
+    /only looking/,
+  );
+  await assert.rejects(
+    look.fill(refOf(await look.view(), /textbox "Quantity/), '3', true),
+    /only looking/,
+  );
+  await look.click(refOf(await look.view(), /button "Choose"/));
+  assert.ok(!site.seen.some(({ path }) => path === '/basket/add'));
+  await look.close();
 });
 
 test('a page that turns itself into checkout is left', async () => {

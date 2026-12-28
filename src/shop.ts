@@ -1,5 +1,13 @@
+import { setTimeout as pause } from 'node:timers/promises';
 import type { Browser, BrowserContext, Locator, Page, Request, Route } from 'playwright';
-import { isCheckoutUrl, onSite, placesOrder, startsCheckout } from './guards.ts';
+import {
+  addsToCart,
+  changesCart,
+  isCheckoutUrl,
+  onSite,
+  placesOrder,
+  startsCheckout,
+} from './guards.ts';
 import type { Login } from './vault.ts';
 
 /** Refused or failed in a way the model can act on. The message is shown to it. */
@@ -8,14 +16,24 @@ export class ShopError extends Error {}
 const ACTION_MS = 10_000;
 const LOAD_MS = 20_000;
 const SETTLE_MS = 2_500;
+const QUIET_MS = 300;
 const MAX_VIEW = 24_000;
+const ONLY_LOOKING = 'You are only looking. Nothing goes in the cart on this job.';
 
 /** Facts about the element about to be used, read from the page itself. */
 interface Target {
   label: string;
-  type: string;
   isCardField: boolean;
   isPassword: boolean;
+  /** The button that Enter presses in this element's form, and where that form goes. */
+  submitLabel: string;
+  submitsTo: string;
+}
+
+interface Options {
+  ignoreHTTPSErrors?: boolean;
+  /** Only looking: nothing may be put in the cart. */
+  lookOnly?: boolean;
 }
 
 /** A page load, in the tab or a pop-up, as opposed to a frame or a resource inside a page. */
@@ -35,20 +53,31 @@ export class Shop {
   private readonly page: Page;
   private readonly domain: string;
   private readonly login: Login | null;
+  private readonly lookOnly: boolean;
+  private readonly loading = new Set<Request>();
+  private passwordSent = false;
+  /** The password was sent and the page stopped asking for it. */
   loggedIn = false;
 
-  private constructor(context: BrowserContext, page: Page, domain: string, login: Login | null) {
+  private constructor(
+    context: BrowserContext,
+    page: Page,
+    domain: string,
+    login: Login | null,
+    lookOnly: boolean,
+  ) {
     this.context = context;
     this.page = page;
     this.domain = domain;
     this.login = login;
+    this.lookOnly = lookOnly;
   }
 
   static async open(
     browser: Browser,
     domain: string,
     login: Login | null,
-    options: { ignoreHTTPSErrors?: boolean } = {},
+    { lookOnly = false, ...options }: Options = {},
   ): Promise<Shop> {
     const context = await browser.newContext({
       viewport: { width: 1280, height: 900 },
@@ -59,8 +88,14 @@ export class Shop {
     });
     context.setDefaultTimeout(ACTION_MS);
     const page = await context.newPage();
-    const shop = new Shop(context, page, domain, login);
+    const shop = new Shop(context, page, domain, login, lookOnly);
     await context.route('**/*', (route) => shop.filter(route));
+    // ponytail: no WebSockets, since orders could go through one unread. Read the messages if a
+    // supplier's site needs them.
+    await context.routeWebSocket(/.*/, (socket) => socket.close());
+    context.on('request', (request) => shop.loading.add(request));
+    context.on('requestfinished', (request) => shop.loading.delete(request));
+    context.on('requestfailed', (request) => shop.loading.delete(request));
     // One tab only: a link that opens another is followed here instead.
     context.on('page', (popup) => {
       if (popup !== page) void shop.adopt(popup);
@@ -77,6 +112,8 @@ export class Shop {
   async visit(url: string): Promise<void> {
     if (!onSite(url, this.domain)) throw new ShopError(`Only pages on ${this.domain} are allowed.`);
     if (isCheckoutUrl(url)) throw new ShopError('That is a checkout page. Stop at the cart.');
+    await this.noteSignIn();
+    this.passwordSent = false;
     await this.page.goto(url, { waitUntil: 'domcontentloaded', timeout: LOAD_MS }).catch(() => {
       throw new ShopError('That page did not load.');
     });
@@ -94,10 +131,28 @@ export class Shop {
       : safe;
   }
 
-  /** The visible words on the page, for checking what the model claims it saw. */
+  /** What the page shows, quantity boxes included, for checking what the model claims it saw. */
   async words(): Promise<string> {
     await this.assertAllowedPage();
-    return this.page.locator('body').innerText();
+    const fields = await this.page.evaluate(() =>
+      [...document.querySelectorAll<HTMLInputElement | HTMLSelectElement>('input,select')]
+        .filter((field) => field.checkVisibility())
+        .map((field) => {
+          if (field instanceof HTMLSelectElement) return field.selectedOptions[0]?.text ?? '';
+          return ['number', 'text', 'tel'].includes(field.type) ? field.value : '';
+        }),
+    );
+    return `${await this.page.locator('body').innerText()}\n${fields.join('\n')}`;
+  }
+
+  /** Whether the open page calls itself a cart, in its address, title or headings. */
+  async isCart(): Promise<boolean> {
+    await this.assertAllowedPage();
+    const headings = await this.page.locator('h1:visible,h2:visible,h3:visible').allInnerTexts();
+    const names = [new URL(this.page.url()).pathname, await this.page.title(), ...headings];
+    return /cart(?!ridge|on|er)|basket|trolley|\bbag\b|requisition|\b(your|my|current|draft) order\b|\border (pad|form|summary)\b/i.test(
+      names.join(' | '),
+    );
   }
 
   async click(ref: string): Promise<void> {
@@ -106,14 +161,19 @@ export class Shop {
     if (startsCheckout(label)) {
       throw new ShopError(`"${label.slice(0, 60)}" goes to checkout or payment. Stop at the cart.`);
     }
+    if (this.lookOnly && addsToCart(label)) throw new ShopError(ONLY_LOOKING);
     await this.act(() => element.click());
   }
 
   async fill(ref: string, text: string, submit: boolean): Promise<void> {
     const element = this.at(ref);
-    const { isCardField, isPassword } = await this.inspect(element);
+    const { isCardField, isPassword, submitLabel } = await this.inspect(element);
     if (isCardField) throw new ShopError('Payment details are never entered.');
     if (isPassword) throw new ShopError('Use fill_login for the password.');
+    if (submit && startsCheckout(submitLabel)) {
+      throw new ShopError(`Enter would press "${submitLabel.slice(0, 60)}". Stop at the cart.`);
+    }
+    if (submit && this.lookOnly && addsToCart(submitLabel)) throw new ShopError(ONLY_LOOKING);
     await this.act(async () => {
       await element.fill(text);
       if (submit) await element.press('Enter');
@@ -121,7 +181,10 @@ export class Shop {
   }
 
   async select(ref: string, option: string): Promise<void> {
-    await this.act(() => this.at(ref).selectOption({ label: option }));
+    const element = this.at(ref);
+    const { isCardField } = await this.inspect(element);
+    if (isCardField) throw new ShopError('Payment details are never entered.');
+    await this.act(() => element.selectOption({ label: option }));
   }
 
   /** Types a saved login into the page. The model picks the field and never sees the value. */
@@ -131,13 +194,12 @@ export class Shop {
     }
     await this.assertAllowedPage();
     const element = this.at(ref);
-    const { isPassword } = await this.inspect(element);
+    const { isPassword, submitsTo } = await this.inspect(element);
     if ((field === 'password') !== isPassword) throw new ShopError(`That is not a ${field} field.`);
-    if (!(await this.postsToSite(element))) {
+    if (!onSite(submitsTo, this.domain)) {
       throw new ShopError('That form sends the login to another site, so it was not filled in.');
     }
     await this.act(() => element.fill(this.login![field]));
-    if (field === 'password') this.loggedIn = true;
   }
 
   private at(ref: string): Locator {
@@ -152,23 +214,29 @@ export class Shop {
         const control = (node.closest('a,button,[role=button],input,select,summary') ??
           node) as HTMLInputElement;
         const attribute = (name: string) => control.getAttribute(name) ?? '';
-        const alts = [...control.querySelectorAll('img[alt]')].map((i) => i.getAttribute('alt'));
-        const isButton = ['submit', 'button', 'image', 'reset'].includes(control.type);
-        const field = `${attribute('autocomplete')} ${attribute('name')} ${control.id} ${attribute('aria-label')} ${attribute('placeholder')}`;
-        const first = [
-          control.innerText,
-          isButton ? control.value : '',
-          attribute('aria-label'),
-          attribute('title'),
-          attribute('alt'),
-          ...alts,
-        ];
-        return {
-          label: first
+        const labelOf = (element: HTMLInputElement) =>
+          [
+            element.innerText,
+            ['submit', 'button', 'image', 'reset'].includes(element.type) ? element.value : '',
+            ...['aria-label', 'title', 'alt'].map((name) => element.getAttribute(name)),
+            ...[...element.querySelectorAll('img[alt]')].map((i) => i.getAttribute('alt')),
+          ]
             .map((part) => part?.trim())
             .filter(Boolean)
-            .join(' '),
-          type: control.type ?? '',
+            .join(' ');
+        const { form } = control;
+        const submitter = [
+          ...(form?.elements ?? []),
+          ...(form?.querySelectorAll('input[type=image]') ?? []),
+        ].find((e) => ['submit', 'image'].includes((e as HTMLInputElement).type)) as
+          HTMLInputElement | undefined;
+        // Read as attributes: a field named "action" hides the form's own property.
+        const action = submitter?.getAttribute('formaction') || form?.getAttribute('action') || '';
+        const field = `${attribute('autocomplete')} ${attribute('name')} ${control.id} ${attribute('aria-label')} ${attribute('placeholder')}`;
+        return {
+          label: labelOf(control),
+          submitLabel: submitter ? labelOf(submitter) : '',
+          submitsTo: new URL(action, document.baseURI).href,
           isPassword: control.tagName === 'INPUT' && control.type === 'password',
           isCardField:
             /\bcc-|card.?(number|num|no)\b|credit.?card|\bcvv\b|\bcvc\b|security.?code/i.test(
@@ -181,13 +249,19 @@ export class Shop {
     }
   }
 
-  private postsToSite(element: Locator): Promise<boolean> {
-    return element
-      .evaluate((node) => (node as HTMLInputElement).form?.action || location.href)
-      .then((action) => onSite(action, this.domain));
+  /**
+   * ponytail: a refusal shown on a page without a password box still counts as signed in, and a
+   * site that scrambles the password in the browser never does. Per-site checks if that matters.
+   */
+  private async noteSignIn(): Promise<void> {
+    if (!this.passwordSent) return;
+    this.loggedIn = (await this.page.locator('input[type=password]:visible').count()) === 0;
   }
 
   private async act(action: () => Promise<unknown>): Promise<void> {
+    // A slow sign-in may have finished since the last step; this step starts from its result.
+    await this.noteSignIn();
+    this.passwordSent = false;
     try {
       await action();
     } catch (error) {
@@ -195,15 +269,26 @@ export class Shop {
       throw new ShopError('That did not work. The element may be hidden, covered or disabled.');
     }
     await this.settle();
+    await this.noteSignIn();
     if (isCheckoutUrl(this.page.url())) {
       await this.page.goBack({ waitUntil: 'domcontentloaded' }).catch(() => undefined);
       throw new ShopError('That led to checkout, so I went back. Stop at the cart.');
     }
   }
 
+  /**
+   * Waits until nothing has loaded for a moment. Not Playwright's `networkidle`: that is reached
+   * once per page, so after a click that only fetches it would show the page from before.
+   */
   private async settle(): Promise<void> {
     await this.page.waitForLoadState('domcontentloaded').catch(() => undefined);
-    await this.page.waitForLoadState('networkidle', { timeout: SETTLE_MS }).catch(() => undefined);
+    const end = Date.now() + SETTLE_MS;
+    let quietSince = Date.now();
+    while (Date.now() < end && Date.now() - quietSince < QUIET_MS) {
+      await pause(50);
+      if (this.loading.size) quietSince = Date.now();
+    }
+    await this.page.waitForLoadState('domcontentloaded').catch(() => undefined);
   }
 
   /** Redirects and scripts can move the page after a step, so this is asked before every use. */
@@ -222,9 +307,12 @@ export class Shop {
     const request = route.request();
     const url = request.url();
     if (['media', 'font'].includes(request.resourceType())) return route.abort();
-    if (url.startsWith('http') && placesOrder(request.method(), url, request.postData())) {
-      return route.abort('blockedbyclient');
+    const [method, body] = [request.method(), request.postData()];
+    if (url.startsWith('http')) {
+      if (placesOrder(method, url, body)) return route.abort('blockedbyclient');
+      if (this.lookOnly && changesCart(method, url, body)) return route.abort('blockedbyclient');
     }
+    if (body && this.sendsPassword(body)) this.passwordSent = true;
     if (isWholePage(request) && (!onSite(url, this.domain) || isCheckoutUrl(url))) {
       return route.abort('blockedbyclient');
     }
@@ -237,6 +325,14 @@ export class Shop {
     await popup.close().catch(() => undefined);
     if (onSite(url, this.domain) && !isCheckoutUrl(url))
       await this.visit(url).catch(() => undefined);
+  }
+
+  private sendsPassword(body: string): boolean {
+    const password = this.login?.password;
+    if (!password) return false;
+    const encoded = new URLSearchParams({ p: password }).toString().slice(2);
+    const asJson = JSON.stringify(password).slice(1, -1);
+    return [password, encoded, asJson].some((form) => body.includes(form));
   }
 
   private redact(text: string): string {

@@ -1,5 +1,6 @@
 import type Anthropic from '@anthropic-ai/sdk';
-import { failed, fillCart, type FoundCart } from './agent.ts';
+import type { Browser } from 'playwright';
+import { failed, fillCart, findOffers, type FoundCart, type Offer } from './agent.ts';
 import { launchBrowser } from './browser.ts';
 import type { Config } from './config.ts';
 import { startEgressProxy, type Resolve } from './egress-proxy.ts';
@@ -17,6 +18,20 @@ export interface CartJob {
   loginName?: string | undefined;
 }
 
+export interface LookupJob {
+  companyId: number;
+  allowedDomain: string;
+  query: string;
+  loginName?: string | undefined;
+}
+
+export interface LookupReply {
+  offers: Offer[];
+  note: string | null;
+  /** False means the prices are the ones any visitor sees. */
+  loggedIn: boolean;
+}
+
 export interface CartReply extends FoundCart {
   cartUrl: string | null;
   screenshotUrl: string | null;
@@ -30,6 +45,8 @@ type CartConfig = Pick<
   | 'CARTS_PER_COMPANY_PER_HOUR'
   | 'CART_TIMEOUT_SECONDS'
   | 'CHROMIUM_SANDBOX'
+  | 'LOOKUPS_PER_COMPANY_PER_HOUR'
+  | 'LOOKUP_TIMEOUT_SECONDS'
   | 'MAX_PARALLEL_CARTS'
   | 'PUBLIC_URL'
 >;
@@ -39,10 +56,10 @@ type Network = { resolve?: Resolve; ignoreHTTPSErrors?: boolean };
 
 export class BusyError extends Error {}
 
-/** Runs cart jobs: a few at a time, a limited number per company, each in its own browser. */
+/** Runs cart and lookup jobs: a few at a time, a limited number per company, each in its own browser. */
 export class Carts {
   private running = 0;
-  private readonly recent = new Map<number, number[]>();
+  private readonly recent = new Map<string, number[]>();
   private readonly config: CartConfig;
   private readonly client: Pick<Anthropic, 'beta'>;
   private readonly vault: Vault;
@@ -64,49 +81,11 @@ export class Carts {
   }
 
   async build(job: CartJob): Promise<CartReply> {
-    this.admit(job.companyId);
-    this.running++;
-    const started = Date.now();
-    try {
-      const reply = await this.run(job);
-      const { status, items, loggedIn } = reply;
-      const fields = { companyId: job.companyId, domain: job.allowedDomain, status, loggedIn };
-      log('cart', { ...fields, items: items.length, ms: Date.now() - started });
-      return reply;
-    } finally {
-      this.running--;
-    }
-  }
-
-  private admit(companyId: number): void {
-    if (this.running >= this.config.MAX_PARALLEL_CARTS)
-      throw new BusyError('Busy. Try again soon.');
-    const since = Date.now() - HOUR_MS;
-    const recent = (this.recent.get(companyId) ?? []).filter((at) => at > since);
-    if (recent.length >= this.config.CARTS_PER_COMPANY_PER_HOUR) {
-      throw new BusyError('This company reached its hourly limit.');
-    }
-    this.recent.set(companyId, [...recent, Date.now()]);
-  }
-
-  private async run(job: CartJob): Promise<CartReply> {
-    const domain = job.allowedDomain;
-    const login = job.loginName
-      ? await this.vault.find({ companyId: job.companyId, loginName: job.loginName, domain })
-      : null;
-    const signal = AbortSignal.timeout(this.config.CART_TIMEOUT_SECONDS * 1000);
-    const proxy = await startEgressProxy(this.network.resolve);
-    const browser = await launchBrowser(proxy.url, this.config.CHROMIUM_SANDBOX).catch((error) => {
-      proxy.close();
-      throw error;
-    });
-    // Closing the browser also ends whatever step it is waiting on.
-    const stop = () => void browser.close().catch(() => undefined);
-    signal.addEventListener('abort', stop);
-    try {
-      const { ignoreHTTPSErrors = false } = this.network;
-      const shop = await Shop.open(browser, domain, login, { ignoreHTTPSErrors });
-      const cart = await fillCart(this.client, this.config.BUYER_MODEL, shop, job.task, signal);
+    const { CARTS_PER_COMPANY_PER_HOUR, CART_TIMEOUT_SECONDS, BUYER_MODEL } = this.config;
+    this.admit(`cart ${job.companyId}`, CARTS_PER_COMPANY_PER_HOUR);
+    const late = { ...failed('The site took too long.'), ...NO_CART };
+    return this.visit('cart', job, CART_TIMEOUT_SECONDS, late, false, async (shop, signal) => {
+      const cart = await fillCart(this.client, BUYER_MODEL, shop, job.task, signal);
       const png = await shop.screenshot().catch(() => null);
       return {
         ...cart,
@@ -116,10 +95,82 @@ export class Carts {
           : null,
         loggedIn: shop.loggedIn,
       };
+    });
+  }
+
+  /** Looks a product up on one site. The cart is left alone. */
+  async find(job: LookupJob): Promise<LookupReply> {
+    const { LOOKUPS_PER_COMPANY_PER_HOUR, LOOKUP_TIMEOUT_SECONDS, BUYER_MODEL } = this.config;
+    this.admit(`lookup ${job.companyId}`, LOOKUPS_PER_COMPANY_PER_HOUR);
+    // Filled in as the search goes, so running out of time keeps what was found.
+    const reply: LookupReply = { offers: [], note: 'The site ran out of time.', loggedIn: false };
+    return this.visit('lookup', job, LOOKUP_TIMEOUT_SECONDS, reply, true, async (shop, signal) => {
+      const save = (offer: Offer) => {
+        reply.offers.push(offer);
+        reply.loggedIn = shop.loggedIn;
+      };
+      const note = await findOffers(this.client, BUYER_MODEL, shop, job.query, signal, save);
+      return { ...reply, note };
+    });
+  }
+
+  private admit(key: string, perHour: number): void {
+    if (this.running >= this.config.MAX_PARALLEL_CARTS)
+      throw new BusyError('Busy. Try again soon.');
+    const since = Date.now() - HOUR_MS;
+    const recent = (this.recent.get(key) ?? []).filter((at) => at > since);
+    if (recent.length >= perHour) throw new BusyError('This company reached its hourly limit.');
+    this.recent.set(key, [...recent, Date.now()]);
+  }
+
+  /** Opens the site in its own browser behind its own proxy, and gives `late` when time is up. */
+  private async visit<T extends { loggedIn: boolean }>(
+    event: 'cart' | 'lookup',
+    job: Pick<CartJob, 'companyId' | 'allowedDomain' | 'loginName'>,
+    seconds: number,
+    late: T,
+    lookOnly: boolean,
+    work: (shop: Shop, signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    this.running++;
+    const started = Date.now();
+    const { companyId, allowedDomain: domain, loginName } = job;
+    try {
+      const login = loginName ? await this.vault.find({ companyId, loginName, domain }) : null;
+      const signal = AbortSignal.timeout(seconds * 1000);
+      const reply = await this.browse(signal, late, async (browser) => {
+        const { ignoreHTTPSErrors = false } = this.network;
+        return work(
+          await Shop.open(browser, domain, login, { ignoreHTTPSErrors, lookOnly }),
+          signal,
+        );
+      });
+      const { loggedIn } = reply;
+      log(event, { companyId, domain, loggedIn, late: reply === late, ms: Date.now() - started });
+      return reply;
+    } finally {
+      this.running--;
+    }
+  }
+
+  private async browse<T>(
+    signal: AbortSignal,
+    late: T,
+    work: (browser: Browser) => Promise<T>,
+  ): Promise<T> {
+    const proxy = await startEgressProxy(this.network.resolve);
+    const browser = await launchBrowser(proxy.url, this.config.CHROMIUM_SANDBOX).catch((error) => {
+      proxy.close();
+      throw error;
+    });
+    // Closing the browser also ends whatever step it is waiting on.
+    const stop = () => void browser.close().catch(() => undefined);
+    signal.addEventListener('abort', stop);
+    try {
+      return await work(browser);
     } catch (error) {
-      if (!signal.aborted) throw error;
-      const late = failed('The site took too long.');
-      return { ...late, cartUrl: null, screenshotUrl: null, loggedIn: false };
+      if (signal.aborted) return late;
+      throw error;
     } finally {
       signal.removeEventListener('abort', stop);
       await browser.close().catch(() => undefined);
@@ -127,3 +178,5 @@ export class Carts {
     }
   }
 }
+
+const NO_CART = { cartUrl: null, screenshotUrl: null, loggedIn: false };

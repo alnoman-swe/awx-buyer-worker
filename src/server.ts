@@ -27,6 +27,12 @@ const cartJob = z.object({
   loginName: loginName.optional(),
   stopBefore: z.literal('payment'),
 });
+const lookupJob = z.object({
+  companyId,
+  allowedDomain: domain,
+  query: z.string().trim().min(1).max(300),
+  loginName: loginName.optional(),
+});
 const loginRef = z.object({ companyId, loginName, domain });
 const savedLogin = loginRef.extend({
   username: z.string().trim().min(1).max(200),
@@ -77,7 +83,7 @@ function send(res: ServerResponse, status: number, body?: unknown): void {
 
 type Deps = {
   config: Pick<Config, 'BUYER_WORKER_KEY' | 'BUYER_VAULT_KEY'>;
-  carts: Pick<Carts, 'build'>;
+  carts: Pick<Carts, 'build' | 'find'>;
   vault: Vault;
   shots: Shots;
 };
@@ -105,6 +111,11 @@ export function createApp({ config, carts, vault, shots }: Deps): Server {
     if (route === 'POST /carts') {
       requireKey(req, config.BUYER_WORKER_KEY);
       return send(res, 200, await carts.build(await readBody(req, cartJob)));
+    }
+
+    if (route === 'POST /offers') {
+      requireKey(req, config.BUYER_WORKER_KEY);
+      return send(res, 200, await carts.find(await readBody(req, lookupJob)));
     }
 
     if (pathname === '/logins') {

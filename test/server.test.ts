@@ -2,7 +2,7 @@ import { tempDir } from './helpers.ts';
 import assert from 'node:assert/strict';
 import type { AddressInfo } from 'node:net';
 import { after, before, test } from 'node:test';
-import { BusyError, type CartJob } from '../src/carts.ts';
+import { BusyError, type CartJob, type LookupJob } from '../src/carts.ts';
 import { loadConfig } from '../src/config.ts';
 import { createApp } from '../src/server.ts';
 import { ShopError } from '../src/shop.ts';
@@ -14,12 +14,17 @@ const dir = tempDir();
 const vault = new Vault(dir, 'ab'.repeat(32));
 const shots = new Shots(dir);
 const jobs: CartJob[] = [];
+const lookups: LookupJob[] = [];
 let fail: Error | null = null;
 const carts = {
   build: async (job: CartJob) => {
     if (fail) throw fail;
     jobs.push(job);
     return { status: 'failed' } as never;
+  },
+  find: async (job: LookupJob) => {
+    lookups.push(job);
+    return { offers: [], note: null, loggedIn: false };
   },
 };
 const app = createApp({ config: keys, carts, vault, shots });
@@ -44,6 +49,13 @@ const job = {
   loginName: 'xpel.com',
   stopBefore: 'payment',
 };
+/** Exactly what its lookUp sends. */
+const lookup = {
+  companyId: 42,
+  allowedDomain: 'xpel.com',
+  query: 'Prime XR 36in',
+  loginName: 'xpel.com',
+};
 const login = {
   companyId: 42,
   loginName: 'xpel.com',
@@ -55,6 +67,7 @@ const login = {
 test('each key opens its own door only', async () => {
   for (const key of [undefined, 'wrong', keys.BUYER_VAULT_KEY]) {
     assert.equal((await call('POST', '/carts', key, job)).status, 401);
+    assert.equal((await call('POST', '/offers', key, lookup)).status, 401);
   }
   for (const key of [undefined, 'wrong', keys.BUYER_WORKER_KEY]) {
     assert.equal((await call('PUT', '/logins', key, login)).status, 401);
@@ -67,6 +80,8 @@ test('each key opens its own door only', async () => {
 test('takes the job the copilot sends, and refuses one that would not stop before payment', async () => {
   assert.equal((await call('POST', '/carts', keys.BUYER_WORKER_KEY, job)).status, 200);
   assert.equal(jobs[0]!.allowedDomain, 'xpel.com');
+  assert.equal((await call('POST', '/offers', keys.BUYER_WORKER_KEY, lookup)).status, 200);
+  assert.deepEqual(lookups, [lookup]);
   for (const bad of [
     { ...job, stopBefore: 'never' },
     { ...job, allowedDomain: 'localhost' },

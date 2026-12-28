@@ -16,9 +16,13 @@ const schema = z.object({
   BUYER_MODEL: z.string().min(1).default('claude-opus-5-6'),
   /** A persistent folder: encrypted logins and recent screenshots. */
   DATA_DIR: z.string().min(1).default('./data'),
-  MAX_PARALLEL_CARTS: z.coerce.number().int().positive().default(2),
+  /** Browsers open at once, for carts and lookups together. */
+  MAX_PARALLEL_CARTS: z.coerce.number().int().positive().default(3),
   CARTS_PER_COMPANY_PER_HOUR: z.coerce.number().int().positive().default(10),
   CART_TIMEOUT_SECONDS: z.coerce.number().int().min(30).max(900).default(240),
+  /** A lookup is one product on one site. */
+  LOOKUPS_PER_COMPANY_PER_HOUR: z.coerce.number().int().positive().default(40),
+  LOOKUP_TIMEOUT_SECONDS: z.coerce.number().int().min(30).max(300).default(90),
   /** `auto` uses Chromium's own sandbox and falls back, with a warning, where the host forbids it. */
   CHROMIUM_SANDBOX: z.enum(['auto', 'on', 'off']).default('auto'),
 });
