@@ -17,6 +17,7 @@ const ACTION_MS = 10_000;
 const LOAD_MS = 20_000;
 const SETTLE_MS = 2_500;
 const QUIET_MS = 300;
+const GLANCE_MS = 2_000;
 const MAX_VIEW = 24_000;
 const ONLY_LOOKING = 'You are only looking. Nothing goes in the cart on this job.';
 
@@ -34,6 +35,8 @@ interface Options {
   ignoreHTTPSErrors?: boolean;
   /** Only looking: nothing may be put in the cart. */
   lookOnly?: boolean;
+  /** Told each step in words, for the person watching. */
+  say?: (step: string) => void;
 }
 
 /** A page load, in the tab or a pop-up, as opposed to a frame or a resource inside a page. */
@@ -56,6 +59,8 @@ export class Shop {
   private readonly lookOnly: boolean;
   private readonly loading = new Set<Request>();
   private passwordSent = false;
+  private loginsTyped = 0;
+  readonly say: (step: string) => void;
   /** The password was sent and the page stopped asking for it. */
   loggedIn = false;
 
@@ -65,19 +70,21 @@ export class Shop {
     domain: string,
     login: Login | null,
     lookOnly: boolean,
+    say: (step: string) => void,
   ) {
     this.context = context;
     this.page = page;
     this.domain = domain;
     this.login = login;
     this.lookOnly = lookOnly;
+    this.say = say;
   }
 
   static async open(
     browser: Browser,
     domain: string,
     login: Login | null,
-    { lookOnly = false, ...options }: Options = {},
+    { lookOnly = false, say = () => undefined, ...options }: Options = {},
   ): Promise<Shop> {
     const context = await browser.newContext({
       viewport: { width: 1280, height: 900 },
@@ -88,7 +95,7 @@ export class Shop {
     });
     context.setDefaultTimeout(ACTION_MS);
     const page = await context.newPage();
-    const shop = new Shop(context, page, domain, login, lookOnly);
+    const shop = new Shop(context, page, domain, login, lookOnly, say);
     await context.route('**/*', (route) => shop.filter(route));
     // ponytail: no WebSockets, since orders could go through one unread. Read the messages if a
     // supplier's site needs them.
@@ -109,9 +116,22 @@ export class Shop {
   url = () => this.page.url();
   screenshot = () => this.page.screenshot({ type: 'png', timeout: ACTION_MS });
 
+  /**
+   * A small picture for the person watching, or null while the page holds the saved login. Asked
+   * before and after, so a login typed while the picture was taken is never in one that is kept.
+   */
+  async glance(): Promise<Buffer | null> {
+    const typed = this.loginsTyped;
+    if (await this.showsLogin()) return null;
+    const picture = await this.page.screenshot({ type: 'jpeg', quality: 50, timeout: GLANCE_MS });
+    return typed !== this.loginsTyped || (await this.showsLogin()) ? null : picture;
+  }
+
   async visit(url: string): Promise<void> {
     if (!onSite(url, this.domain)) throw new ShopError(`Only pages on ${this.domain} are allowed.`);
     if (isCheckoutUrl(url)) throw new ShopError('That is a checkout page. Stop at the cart.');
+    const { pathname } = new URL(url);
+    this.say(`Opening ${pathname === '/' ? this.domain : pathname}`);
     await this.noteSignIn();
     this.passwordSent = false;
     await this.page.goto(url, { waitUntil: 'domcontentloaded', timeout: LOAD_MS }).catch(() => {
@@ -162,6 +182,7 @@ export class Shop {
       throw new ShopError(`"${label.slice(0, 60)}" goes to checkout or payment. Stop at the cart.`);
     }
     if (this.lookOnly && addsToCart(label)) throw new ShopError(ONLY_LOOKING);
+    this.say(label ? `Clicking “${label.slice(0, 60)}”` : 'Clicking');
     await this.act(() => element.click());
   }
 
@@ -174,6 +195,7 @@ export class Shop {
       throw new ShopError(`Enter would press "${submitLabel.slice(0, 60)}". Stop at the cart.`);
     }
     if (submit && this.lookOnly && addsToCart(submitLabel)) throw new ShopError(ONLY_LOOKING);
+    this.say(`Typing “${text.slice(0, 60)}”`);
     await this.act(async () => {
       await element.fill(text);
       if (submit) await element.press('Enter');
@@ -184,6 +206,7 @@ export class Shop {
     const element = this.at(ref);
     const { isCardField } = await this.inspect(element);
     if (isCardField) throw new ShopError('Payment details are never entered.');
+    this.say(`Choosing “${option.slice(0, 60)}”`);
     await this.act(() => element.selectOption({ label: option }));
   }
 
@@ -199,7 +222,30 @@ export class Shop {
     if (!onSite(submitsTo, this.domain)) {
       throw new ShopError('That form sends the login to another site, so it was not filled in.');
     }
+    this.say('Signing in');
+    this.loginsTyped++;
     await this.act(() => element.fill(this.login![field]));
+  }
+
+  /** Whether a field holds the saved login, or the page prints the password. */
+  private async showsLogin(): Promise<boolean> {
+    if (!this.login) return false;
+    const { username, password } = this.login;
+    const read = this.page.frames().map(async (frame) => {
+      // A locator, since those also look inside shadow roots.
+      const fields = await frame
+        .locator('input,textarea')
+        .evaluateAll((all) => all.map((field) => (field as HTMLInputElement).value));
+      const text = await frame.evaluate(() => document.body?.innerText ?? '');
+      return (
+        fields.some((value) => value === username || value.includes(password)) ||
+        text.includes(password)
+      );
+    });
+    const late = pause(GLANCE_MS, null, { ref: false }).then(() => {
+      throw new ShopError('The page is busy.');
+    });
+    return (await Promise.race([Promise.all(read), late])).some(Boolean);
   }
 
   private at(ref: string): Locator {

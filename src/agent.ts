@@ -161,7 +161,10 @@ export async function findOffers(
       if (offer.partNumber) assertShown(page, offer.partNumber, 'the part number');
       if (offer.price !== null) assertNumber(moneyIn(page), offer.price, 'a price');
       const key = `${shop.url()} ${tidy(offer.name)}`;
-      if (!seen.has(key) && seen.size < MAX_OFFERS) save({ ...offer, url: shop.url() });
+      if (!seen.has(key) && seen.size < MAX_OFFERS) {
+        shop.say(`Found ${offer.name}`);
+        save({ ...offer, url: shop.url() });
+      }
       seen.add(key);
       return { text: seen.size >= MAX_OFFERS ? 'Saved. That is enough: call done.' : 'Saved.' };
     },
@@ -286,6 +289,7 @@ async function finish(shop: Shop, cart: FoundCart): Promise<FoundCart> {
   if (!(await shop.isCart())) {
     throw new ShopError('This is not the cart page. Open the cart, then finish.');
   }
+  shop.say('Checking the cart');
   const page = tidy(await shop.words());
   for (const { name, quantity, price } of cart.items) {
     assertShown(page, name, 'the name');

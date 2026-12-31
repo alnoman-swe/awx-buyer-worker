@@ -8,6 +8,7 @@ import { createApp } from '../src/server.ts';
 import { ShopError } from '../src/shop.ts';
 import { Shots } from '../src/shots.ts';
 import { Vault } from '../src/vault.ts';
+import { Watches } from '../src/watch.ts';
 
 const keys = { BUYER_WORKER_KEY: 'w'.repeat(32), BUYER_VAULT_KEY: 'v'.repeat(32) };
 const dir = tempDir();
@@ -17,6 +18,7 @@ const jobs: CartJob[] = [];
 const lookups: LookupJob[] = [];
 let fail: Error | null = null;
 const carts = {
+  watches: new Watches(),
   build: async (job: CartJob) => {
     if (fail) throw fail;
     jobs.push(job);
@@ -90,6 +92,31 @@ test('takes the job the copilot sends, and refuses one that would not stop befor
   ]) {
     assert.equal((await call('POST', '/carts', keys.BUYER_WORKER_KEY, bad)).status, 400);
   }
+});
+
+test('a job is watched with the worker key, by the person it is for', async () => {
+  const id = 'a'.repeat(48);
+  carts.watches.start({ id, viewer: '42:7' }).say('Opening xpel.com');
+  const key = keys.BUYER_WORKER_KEY;
+  const seen = await call('GET', `/watch/${id}?viewer=42:7&after=0`, key);
+  assert.deepEqual(await seen.json(), {
+    picture: null,
+    frame: 0,
+    hidden: false,
+    steps: ['Opening xpel.com'],
+    ended: false,
+  });
+  for (const [path, k, status] of [
+    [`/watch/${id}?viewer=42:7`, undefined, 401],
+    [`/watch/${id}?viewer=42:7`, keys.BUYER_VAULT_KEY, 401],
+    [`/watch/${id}?viewer=42:8`, key, 404],
+    [`/watch/${id}`, key, 404],
+    [`/watch/${'b'.repeat(48)}?viewer=42:7`, key, 404],
+  ] as const) {
+    assert.equal((await call('GET', path, k)).status, status, path);
+  }
+  const watched = { ...lookup, watch: { id: 'guess', viewer: '42:7' } };
+  assert.equal((await call('POST', '/offers', key, watched)).status, 400);
 });
 
 test('saves, lists and deletes a login without ever returning it', async () => {

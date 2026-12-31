@@ -8,6 +8,7 @@ import { log } from './log.ts';
 import { Shop } from './shop.ts';
 import type { Shots } from './shots.ts';
 import type { Vault } from './vault.ts';
+import { Watches, type WatchRequest } from './watch.ts';
 
 const HOUR_MS = 60 * 60 * 1000;
 
@@ -16,6 +17,7 @@ export interface CartJob {
   allowedDomain: string;
   task: string;
   loginName?: string | undefined;
+  watch?: WatchRequest | undefined;
 }
 
 export interface LookupJob {
@@ -23,6 +25,7 @@ export interface LookupJob {
   allowedDomain: string;
   query: string;
   loginName?: string | undefined;
+  watch?: WatchRequest | undefined;
 }
 
 export interface LookupReply {
@@ -58,6 +61,7 @@ export class BusyError extends Error {}
 
 /** Runs cart and lookup jobs: a few at a time, a limited number per company, each in its own browser. */
 export class Carts {
+  readonly watches = new Watches();
   private running = 0;
   private readonly recent = new Map<string, number[]>();
   private readonly config: CartConfig;
@@ -126,7 +130,7 @@ export class Carts {
   /** Opens the site in its own browser behind its own proxy, and gives `late` when time is up. */
   private async visit<T extends { loggedIn: boolean }>(
     event: 'cart' | 'lookup',
-    job: Pick<CartJob, 'companyId' | 'allowedDomain' | 'loginName'>,
+    job: Pick<CartJob, 'companyId' | 'allowedDomain' | 'loginName' | 'watch'>,
     seconds: number,
     late: T,
     lookOnly: boolean,
@@ -135,20 +139,24 @@ export class Carts {
     this.running++;
     const started = Date.now();
     const { companyId, allowedDomain: domain, loginName } = job;
+    const watch = job.watch && this.watches.start(job.watch);
     try {
       const login = loginName ? await this.vault.find({ companyId, loginName, domain }) : null;
       const signal = AbortSignal.timeout(seconds * 1000);
       const reply = await this.browse(signal, late, async (browser) => {
         const { ignoreHTTPSErrors = false } = this.network;
-        return work(
-          await Shop.open(browser, domain, login, { ignoreHTTPSErrors, lookOnly }),
-          signal,
-        );
+        const options = { ignoreHTTPSErrors, lookOnly, ...(watch ? { say: watch.say } : {}) };
+        const shop = await Shop.open(browser, domain, login, options);
+        watch?.show(shop);
+        const done = await work(shop, signal);
+        await watch?.last();
+        return done;
       });
       const { loggedIn } = reply;
       log(event, { companyId, domain, loggedIn, late: reply === late, ms: Date.now() - started });
       return reply;
     } finally {
+      if (job.watch) this.watches.end(job.watch.id);
       this.running--;
     }
   }

@@ -230,3 +230,49 @@ test('a lookup that runs out of time keeps what it found, and has its own hourly
   assert.match(found.note!, /time/);
   await assert.rejects(carts.find(search), /hourly limit/);
 });
+
+test('a job can be watched while it runs, by the one person it is for', async () => {
+  const { carts, vault } = build([
+    open('/login'),
+    (view) => ({
+      name: 'fill_login',
+      input: { field: 'password', ref: refOf(view, /textbox "Password"/) },
+    }),
+    click(/button "Log in"/),
+    ...addTwo,
+    finish(),
+  ]);
+  const ref = { companyId: 42, loginName: 'supplier.test', domain: 'supplier.test' };
+  await vault.save(ref, { username: 'shop@x.com', password: 'hunter2-secret' });
+  const watch = { id: 'c'.repeat(48), viewer: '42:7' };
+  const cart = carts.build({ ...job, loginName: 'supplier.test', watch });
+
+  const views = [];
+  let frame = 0;
+  for (;;) {
+    const view = (await carts.watches.view(watch.id, '42:7', frame))!;
+    views.push(view);
+    frame = view.frame;
+    if (view.ended) break;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  assert.equal((await cart).status, 'ready_for_payment');
+  assert.equal(await carts.watches.view(watch.id, '42:8', 0), null);
+
+  const pictures = views.filter(({ picture }) => picture);
+  assert.ok(pictures.length >= 2, `${pictures.length} pictures`);
+  assert.ok(views.some(({ hidden }) => hidden));
+  assert.ok(views.every(({ hidden, picture }) => !hidden || picture === null));
+  const { steps } = views.at(-1)!;
+  assert.deepEqual(steps, [
+    'Opening supplier.test',
+    'Opening /login',
+    'Signing in',
+    'Clicking “Log in”',
+    'Opening /p/xr36',
+    'Typing “2”',
+    'Clicking “Add to basket”',
+    'Checking the cart',
+  ]);
+  assert.doesNotMatch(JSON.stringify(views.map((v) => v.steps)), /hunter2|shop@x/);
+});

@@ -22,6 +22,7 @@ hostile fake shop (`test/shop.test.ts`).
 | Reach a payment company, the private network or this machine | `egress-proxy.ts` |
 | Show a password to the model, a log or an API caller | `shop.ts`, `vault.ts` |
 | Use a login on a site it wasn't saved for | `vault.ts` |
+| Show the saved login in a live picture, or a job to anyone but its viewer | `shop.ts` `glance`, `watch.ts` |
 | Report a name, quantity, price or total the open page doesn't show | `agent.ts` |
 
 The rules match words and addresses, so an unusual shop could still name its order button something
@@ -33,6 +34,7 @@ new. Use supplier accounts **without a saved card or pay-on-account ordering** w
 | --- | --- | --- |
 | `POST /carts` | `BUYER_WORKER_KEY` | `{companyId, allowedDomain, task, loginName?, stopBefore: "payment"}` → the cart |
 | `POST /offers` | `BUYER_WORKER_KEY` | `{companyId, allowedDomain, query, loginName?}` → up to 5 `offers`, each with the page it was read from |
+| `GET /watch/:id?viewer=&after=` | `BUYER_WORKER_KEY` | The page as it is now (JPEG) and the steps so far, for a job sent with `watch: {id, viewer}`. Until 2 minutes after it ends |
 | `PUT /logins` | `BUYER_VAULT_KEY` | `{companyId, loginName, domain, username, password}` |
 | `GET /logins?companyId=` | `BUYER_VAULT_KEY` | The sites with a saved login, never the login |
 | `DELETE /logins` | `BUYER_VAULT_KEY` | `{companyId, loginName, domain}` |
@@ -69,6 +71,8 @@ container is the only wall around the browser. That is common on shared hosts. S
 - Numbers are checked against the whole page, not each item's own line. `stock` and `details` are the
   model's reading and are not checked.
 - Sites that only work over WebSockets won't work.
+- Live pictures are held in memory and taken only while somebody is looking. They show what the site
+  shows a signed-in shop: its own prices, account name and address.
 - Captchas and one-time codes: the job stops and says so.
 - A cart filled without a login exists only in the worker's browser, so the shop gets the list and the
   screenshot, not a cart they can open. The reply says `loggedIn: false`.

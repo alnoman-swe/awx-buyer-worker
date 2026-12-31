@@ -20,11 +20,16 @@ const domain = z.string().transform((value, ctx) => {
 const companyId = z.number().int().positive();
 const loginName = z.string().regex(/^[\w.@-]{1,200}$/);
 
+const watchId = z.string().regex(/^[0-9a-f]{48}$/);
+const viewer = z.string().regex(/^[\w:.-]{1,100}$/);
+const watch = z.object({ id: watchId, viewer });
+
 const cartJob = z.object({
   companyId,
   allowedDomain: domain,
   task: z.string().trim().min(1).max(500),
   loginName: loginName.optional(),
+  watch: watch.optional(),
   stopBefore: z.literal('payment'),
 });
 const lookupJob = z.object({
@@ -32,6 +37,7 @@ const lookupJob = z.object({
   allowedDomain: domain,
   query: z.string().trim().min(1).max(300),
   loginName: loginName.optional(),
+  watch: watch.optional(),
 });
 const loginRef = z.object({ companyId, loginName, domain });
 const savedLogin = loginRef.extend({
@@ -83,7 +89,7 @@ function send(res: ServerResponse, status: number, body?: unknown): void {
 
 type Deps = {
   config: Pick<Config, 'BUYER_WORKER_KEY' | 'BUYER_VAULT_KEY'>;
-  carts: Pick<Carts, 'build' | 'find'>;
+  carts: Pick<Carts, 'build' | 'find' | 'watches'>;
   vault: Vault;
   shots: Shots;
 };
@@ -116,6 +122,16 @@ export function createApp({ config, carts, vault, shots }: Deps): Server {
     if (route === 'POST /offers') {
       requireKey(req, config.BUYER_WORKER_KEY);
       return send(res, 200, await carts.find(await readBody(req, lookupJob)));
+    }
+
+    const watched = req.method === 'GET' && /^\/watch\/([0-9a-f]{48})$/.exec(pathname);
+    if (watched) {
+      requireKey(req, config.BUYER_WORKER_KEY);
+      // Without `after`, the steps alone.
+      const after = searchParams.has('after') ? Number(searchParams.get('after')) : undefined;
+      const view = await carts.watches.view(watched[1]!, searchParams.get('viewer') ?? '', after);
+      if (!view) throw new HttpError(404, 'Not found');
+      return send(res, 200, view);
     }
 
     if (pathname === '/logins') {

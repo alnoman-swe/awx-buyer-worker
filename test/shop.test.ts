@@ -155,3 +155,25 @@ test('a page can not reach the private network, this machine or a payment compan
   await shop.visit(`${at}/leak`);
   assert.match(await shop.words(), /blocked blocked blocked/);
 });
+
+test('the person watching never gets a picture with the login in it', async () => {
+  const isJpeg = (picture: Buffer | null) => picture?.subarray(0, 2).toString('hex') === 'ffd8';
+  await shop.visit(`${at}/login`);
+  assert.ok(isJpeg(await shop.glance()), 'an empty form is fine');
+  const email = refOf(await shop.view(), /textbox "Email"/);
+  await shop.fillLogin('username', email);
+  assert.equal(await shop.glance(), null);
+  const [leaving] = await Promise.all([shop.glance(), shop.fill(email, '', false)]);
+  assert.equal(leaving, null, 'still filled in when the picture was asked for');
+
+  await shop.visit(`${at}/login`);
+  const ref = refOf(await shop.view(), /textbox "Password"/);
+  const [during] = await Promise.all([shop.glance(), shop.fillLogin('password', ref)]);
+  assert.equal(during, null, 'typed while the picture was being taken');
+  assert.equal(await shop.glance(), null);
+
+  await press(/button "Log in"/);
+  assert.equal(await shop.glance(), null, 'the account page prints the password');
+  await shop.visit(`${at}/cart`);
+  assert.ok(isJpeg(await shop.glance()));
+});
